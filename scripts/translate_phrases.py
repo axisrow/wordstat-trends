@@ -8,11 +8,11 @@
 Без ключа скрипт не падает: показывает, что уже в кэше и что осталось
 непереведённым (кэш — источник истины, сервис — пополнение для новых фраз).
 
-Кандидаты на перевод — **артефакт витрины** ``site_data/showcase.json``
-(issue #127): ``phrases[].phrase`` и ``niches[].topic`` — ровно те строки,
-которые рендер ищет в кэше при сборке. Фикстуры ``tests/fixtures/
-dynamics_*.csv`` (фразы из заголовков выгрузки) плюс темы кластеров из
-:mod:`wordstat_trends.nlp.clustering` — fallback, когда артефакта ещё нет.
+Кандидаты на перевод — точные фразы ``phrases[].phrase`` из артефакта
+``site_data/showcase.json`` (#127). Если фраз нет, берём их из заголовков
+фикстур ``tests/fixtures/dynamics_*.csv``. Темы ниш (``niches[].topic``) —
+списки лемм, их переводы добавляем в кэш вручную (#132). Без записи
+в кэше zh-витрина показывает оригинал с маркером отсутствия перевода.
 
 Несовпадение ключей («курсы английского» в витрине против «курсы
 английского языка» в кэше, issue #127) решено переводом точных фраз
@@ -51,11 +51,9 @@ _PHRASE_RE = re.compile(r"запросов «([^»]+)»")
 
 
 def showcase_phrases(path: Path = SHOWCASE_PATH) -> list[str]:
-    """Кандидаты из живого артефакта витрины: ``phrases[].phrase`` + ``niches[].topic``.
+    """Точные фразы витрины без меток ниш.
 
-    Это ровно строки, которые ``build_site`` ищет в кэше при рендере zh-страниц,
-    поэтому ключи кэша совпадают с запросами рендера дословно. Отсутствующий
-    файл — не ошибка (артефакта может ещё не быть — fallback на фикстуры);
+    Отсутствующий файл — не ошибка (fallback на фикстуры);
     битый JSON — ошибка: молча перевести не те фразы хуже, чем упасть громко.
     """
 
@@ -63,9 +61,6 @@ def showcase_phrases(path: Path = SHOWCASE_PATH) -> list[str]:
         return []
     data = json.loads(path.read_text(encoding="utf-8"))
     phrases = [item["phrase"] for item in data.get("phrases", []) if item.get("phrase")]
-    phrases += [
-        item["topic"] for item in data.get("niches", []) if item.get("topic")
-    ]
     return list(dict.fromkeys(phrases))
 
 
@@ -79,23 +74,6 @@ def fixture_phrases() -> list[str]:
         if match:
             phrases.append(match.group(1))
     return list(dict.fromkeys(phrases))
-
-
-def cluster_topics(phrases: list[str]) -> list[str]:
-    """Метку-тема каждого кластера — тоже кандидаты перевода.
-
-    Degenerate случаи (меньше фраз, чем минимальное k сетки) не роняют
-    прогон: метки кластеров — дополнение к фразам, а не обязательство.
-    """
-
-    try:
-        from wordstat_trends.nlp.clustering import cluster_phrases
-
-        result = cluster_phrases(phrases, pipeline="tfidf")
-        return [cluster.topic for cluster in result.clusters if cluster.topic]
-    except Exception as exc:  # noqa: BLE001 — прогон пополнения не ради кластеров
-        print(f"i18n: кластеризация не выполнена ({exc}) — кандидаты только фикстуры")
-        return []
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -122,15 +100,12 @@ def main(argv: list[str] | None = None) -> int:
             # fallback (заметка ревью PR #130).
             print(
                 f"i18n: предупреждение: артефакт {args.showcase} существует, "
-                f"но не содержит фраз/niche-тем — проверьте сбор витрины"
+                f"но не содержит фраз — проверьте сбор витрины"
             )
         else:
             source += " не найден"
-        # Fallback до первого живого сбора: кандидаты те же, что видны в тестах
-        # (фикстуры + темы кластеров).
         phrases = fixture_phrases()
-        phrases += [topic for topic in cluster_topics(phrases) if topic not in phrases]
-        source += "; fallback — фикстуры + темы кластеров"
+        source += "; fallback — фикстуры"
     if not phrases:
         print("i18n: кандидаты на перевод не найдены")
         return 1

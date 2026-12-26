@@ -142,11 +142,10 @@ def test_display_phrase_normalizes_locale_tag():
 class TestShowcaseCandidates:
     """Кандидаты пополнения — живой артефакт витрины (issue #127).
 
-    Ключ кэша должен совпадать с фразой рендера дословно: строится из тех же
-    полей ``phrases[].phrase`` + ``niches[].topic``, что читает ``build_site``.
+    Фразы переводятся дословно по ключу, темы-леммы — только вручную (#132).
     """
 
-    def test_phrases_and_niche_topics_are_candidates(self, tmp_path):
+    def test_only_exact_phrases_are_candidates(self, tmp_path):
         from scripts.translate_phrases import showcase_phrases
 
         artifact = {
@@ -161,8 +160,6 @@ class TestShowcaseCandidates:
         assert showcase_phrases(path) == [
             "курсы английского",
             "купить телефон",
-            "английский, курс",
-            "телефон, купить",
         ]
 
     def test_missing_artifact_is_empty_for_fallback(self, tmp_path):
@@ -179,10 +176,12 @@ class TestShowcaseCandidates:
         with pytest.raises(json.JSONDecodeError):
             showcase_phrases(path)
 
-    def test_main_takes_candidates_from_artifact_not_fixtures(self, tmp_path, capsys):
+    def test_main_takes_candidates_from_artifact_not_fixtures(self, tmp_path, capsys, monkeypatch):
         # Живой сбор: фразы витрины («подарки на новый год») не входят в
         # фикстуры, но обязаны попасть в кандидатский список отчёта.
-        from scripts.translate_phrases import main
+        from scripts.translate_phrases import API_KEY_ENV, main
+
+        monkeypatch.delenv(API_KEY_ENV, raising=False)
 
         artifact = {
             "phrases": [{"phrase": "курсы английского"}, {"phrase": "подарки на новый год"}],
@@ -200,16 +199,42 @@ class TestShowcaseCandidates:
         out = capsys.readouterr().out
         assert "артефакт витрины" in out
         assert "подарки на новый год" in out  # фраза живого сбора — в отчёте
-        assert "английский, курс" in out  # метка кластера витрины — тоже
+        assert "английский, курс" not in out
         # Без ключа кэш не меняется.
         assert json.loads(cache_path.read_text(encoding="utf-8")) == {
             "курсы английского": "英语课程"
         }
 
-    def test_empty_artifact_warns_and_falls_back(self, tmp_path, capsys):
+    def test_refill_skips_lemma_lists_and_preserves_manual_topics(self, tmp_path, monkeypatch):
+        from scripts.translate_phrases import API_KEY_ENV, main
+
+        def fetch(phrases, api_key):
+            assert phrases == ["подарки на новый год"]
+            return ["新年礼物"]
+
+        monkeypatch.setenv(API_KEY_ENV, "test")
+        monkeypatch.setattr("wordstat_trends.i18n_phrases.google_translate_fetch", fetch)
+        showcase = tmp_path / "showcase.json"
+        artifact = {
+            "phrases": [{"phrase": "подарки на новый год"}],
+            "niches": [{"topic": "подарок, год, на"}, {"topic": "английский, курс"}],
+        }
+        showcase.write_text(json.dumps(artifact), encoding="utf-8")
+        cache_path = tmp_path / "cache.json"
+        TranslationCache({"английский, курс": "英语课程"}).save(cache_path)
+
+        assert main(["--showcase", str(showcase), "--cache", str(cache_path)]) == 0
+        assert json.loads(cache_path.read_text(encoding="utf-8")) == {
+            "английский, курс": "英语课程",
+            "подарки на новый год": "新年礼物",
+        }
+
+    def test_empty_artifact_warns_and_falls_back(self, tmp_path, capsys, monkeypatch):
         # Артефакт есть, но пуст — проблема сбора не маскируется молчаливым
         # fallback (заметка ревью PR #130).
-        from scripts.translate_phrases import main
+        from scripts.translate_phrases import API_KEY_ENV, main
+
+        monkeypatch.delenv(API_KEY_ENV, raising=False)
 
         showcase = tmp_path / "showcase.json"
         showcase.write_text(
