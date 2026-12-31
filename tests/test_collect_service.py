@@ -341,3 +341,101 @@ def test_commit_results_skips_commit_when_rm_fails_and_key_stays_tracked(
     # коммит не сделан: HEAD остался setup-коммитом, результат не уехал
     log_lines = _git(repo, "log", "--format=%s").splitlines()
     assert log_lines == ["init: ключ попал в репозиторий"]
+
+
+@pytest.mark.parametrize("error", [
+    "Error: Wordstat requires an authenticated Yandex session in the attached Chrome",
+    "вторая: Wordstat requires an authenticated Yandex session in the attached Chrome\nСобрано 0 из 1",
+    "wordstat.errors.AuthenticationRequiredError: secret",
+])
+def test_scheduler_stops_on_auth(service, monkeypatch, caplog, error):
+    svc, base, *_ = service
+    svc.cfg.phrases_file.write_text("первая\nвторая\nтретья")
+    svc.cfg.graph_enabled = True
+    svc.cfg.graph_state_file = svc.cfg.results_dir.parent / "graph.json"
+    calls = []
+    pauses = []
+    commits = []
+
+    def collect(cmd, **kwargs):
+        calls.append(cmd[2])
+        return subprocess.CompletedProcess(cmd, int(len(calls) > 1), stderr=error)
+
+    monkeypatch.setattr(subprocess, "run", collect)
+    monkeypatch.setattr("wordstat_trends.collect_service.time.sleep", pauses.append)
+    monkeypatch.setattr(svc, "_commit_results", lambda: commits.append(True))
+    monkeypatch.setattr(svc, "_graph_advance", lambda _: pytest.fail("auth"))
+    svc.scheduler_once()
+    _, status = request(f"{base}/status", method="GET", token=None)
+    assert calls == ["первая", "вторая"]
+    assert pauses == [0] and commits == [True]
+    assert status["last_error"] == "auth"
+    assert status["collected"] == status["failed"] == 1
+    assert "secret" not in caplog.text
+
+
+def test_regular_failure_continues(service, monkeypatch):
+    svc, *_ = service
+    svc.cfg.phrases_file.write_text("AuthenticationRequiredError\nдругая")
+    outcomes = iter([1, 0])
+
+    def collect(cmd, **kwargs):
+        return subprocess.CompletedProcess(cmd, next(outcomes), stderr="AuthenticationRequiredError: timeout")
+
+    monkeypatch.setattr(subprocess, "run", collect)
+    svc.scheduler_once()
+    assert svc.status()["last_error"] is None
+    assert svc.status()["collected"] == svc.status()["failed"] == 1
+
+
+def test_freshness_without_successful_run(service, monkeypatch, caplog):
+    import os
+
+    svc, base, *_ = service
+    svc.cfg.collect_interval_s = 10
+    run = svc.cfg.results_dir / "runs" / "today"
+    run.mkdir(parents=True)
+    (run / "manifest.json").write_text("{}")
+    svc.scheduler_once()
+    assert "stale" in caplog.text
+    assert request(f"{base}/status", method="GET", token=None)[1]["stale"] is True
+    export = run / "dynamics.parquet"
+    export.write_bytes(b"fixture")
+    os.utime(export, (100, 100))
+    monkeypatch.setattr("wordstat_trends.collect_service.time.time", lambda: 120)
+    svc.scheduler_once()
+    assert svc.status()["stale"] is False
+    monkeypatch.setattr("wordstat_trends.collect_service.time.time", lambda: 121)
+    assert svc.status()["stale"] is True
+
+
+def test_operator_check(service):
+    import sys
+
+    svc, base, *_ = service
+    script = Path(__file__).resolve().parents[1] / "scripts" / "check_freshness.py"
+
+    def probe(path="/status"):
+        return subprocess.Popen(
+            [sys.executable, str(script), base + path], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        )
+
+    svc._status.phrases = ["secret"]
+    svc._status.last_error = "auth"
+    proc = probe()
+    assert proc.communicate(timeout=10) == ("", "wordstat: auth, stale\n")
+    assert proc.returncode == 1
+    export = svc.cfg.results_dir / "runs" / "today" / "dynamics.parquet"
+    export.parent.mkdir(parents=True)
+    export.write_bytes(b"fixture")
+    svc.scheduler_once()
+    proc = probe()
+    assert proc.communicate(timeout=10) == ("", "wordstat: auth\n")
+    assert proc.returncode == 1
+    svc._status.last_error = None
+    proc = probe()
+    assert proc.communicate(timeout=10) == ("", "")
+    assert proc.returncode == 0
+    proc = probe("/missing")
+    proc.communicate(timeout=10)
+    assert proc.returncode == 2
