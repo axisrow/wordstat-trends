@@ -45,6 +45,17 @@ MAX_BODY_BYTES = 32 * 1024
 MAX_PHRASE_LEN = 512
 
 
+def _auth_failed(stderr: str, phrase: str) -> bool:
+    # wordstat-cli d56e031: Click печатает «Error: …» либо «<фраза>: …»
+    # без имени исключения. Сама фраза может совпасть с именем ошибки.
+    message = "Wordstat requires an authenticated Yandex session in the attached Chrome"
+    for line in stderr.splitlines():
+        detail = line.removeprefix(f"{phrase}: ").removeprefix("Error: ")
+        if detail == message or detail.partition(":")[0].split(".")[-1] == "AuthenticationRequiredError":
+            return True
+    return False
+
+
 @dataclass
 class Config:
     cdp_port: int = 9222
@@ -142,11 +153,30 @@ class CollectService:
         self.cfg = cfg
         self._lock = threading.Lock()
         self._status = _RunStatus()
+        self._last_export = self._latest_export()
 
     # --- статус ---------------------------------------------------------------
 
     def status(self) -> dict:
-        return self._status.as_dict()
+        return {**self._status.as_dict(), "stale": self._stale()}
+
+    def _latest_export(self) -> float | None:
+        # CLI пишет manifest.json ещё до первой успешной выгрузки.
+        try:
+            files = self.cfg.results_dir.glob("runs/*/*.parquet")
+            return max((p.stat().st_mtime for p in files if p.is_file()), default=None)
+        except OSError:
+            log.warning("не удалось проверить свежесть выгрузок")
+            return None
+
+    def _stale(self) -> bool:
+        latest = self._last_export
+        return latest is None or time.time() - latest > 2 * self.cfg.collect_interval_s
+
+    def _check_freshness(self) -> None:
+        self._last_export = self._latest_export()
+        if self._stale():
+            log.critical("stale: нет выгрузок за два интервала сбора")
 
     def is_running(self) -> bool:
         return self._status.state == "running"
@@ -181,15 +211,19 @@ class CollectService:
         self._status = _RunStatus(state="running", started_at=time.time(), phrases=phrases)
         try:
             self._collect(phrases)
-            if graph_seeds is not None:
+            if graph_seeds is not None and self._status.last_error != "auth":
                 self._graph_advance(graph_seeds)
         except Exception as exc:  # noqa: BLE001 — статус прогона важнее чистоты исключения
-            self._status.last_error = f"{type(exc).__name__}: {exc}"
+            if self._status.last_error != "auth":
+                self._status.last_error = f"{type(exc).__name__}: {exc}"
             log.exception("прогон завершился ошибкой")
         finally:
-            self._status.state = "idle"
-            self._status.finished_at = time.time()
-            self._lock.release()
+            try:
+                self._check_freshness()
+            finally:
+                self._status.state = "idle"
+                self._status.finished_at = time.time()
+                self._lock.release()
 
     def _collect(self, phrases: list[str]) -> None:
         self.cfg.results_dir.mkdir(parents=True, exist_ok=True)
@@ -221,6 +255,12 @@ class CollectService:
                 # Известное ограничение wordstat-cli#2: прогон может падать на
                 # середине — фиксируем и идём дальше.
                 self._status.failed += 1
+                if _auth_failed(proc.stderr or "", phrase):
+                    self._status.last_error = "auth"
+                    log.critical("auth: сессия Яндекса недействительна, сбор остановлен")
+                    if self._status.collected:
+                        self._commit_results()
+                    return
                 log.warning("фраза <%s> не собрана (rc=%s), продолжаем", phrase, proc.returncode)
             else:
                 self._status.collected += 1
@@ -346,6 +386,7 @@ class CollectService:
         """
         phrases = self._phrases_from_file()
         if phrases is None:
+            self._check_freshness()
             log.info("список фраз не найден (%s), прогон по расписанию пропущен", self.cfg.phrases_file)
             return
         extra: list[str] = []
